@@ -44,7 +44,7 @@ thread_local! {
     /// 96-DPI design units and goes through `s()` before reaching Win32.
     static DPI: Cell<u32> = const { Cell::new(96) };
     #[allow(clippy::type_complexity)]
-    static CTRLS: RefCell<Option<(HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND)>> = const { RefCell::new(None) };
+    static CTRLS: RefCell<Option<(HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND)>> = const { RefCell::new(None) };
     static REFRESHING: RefCell<bool> = const { RefCell::new(false) };
     // The config the dialog was opened with, so a "Refresh Now" preview
     // (which applies the *unsaved, edited* config to the real desktop/lock
@@ -170,12 +170,31 @@ fn apply_font(hwnd: HWND) {
 
 fn get_current_config() -> Config {
     CTRLS.with(|c| unsafe {
-        let (enable_check, u, style, i, count_hwnd, a, l_check, l_user, _, _, _, _, source) =
-            c.borrow().unwrap();
+        let (
+            enable_check,
+            u,
+            style,
+            i,
+            count_hwnd,
+            a,
+            l_check,
+            l_user,
+            _,
+            _,
+            _,
+            _,
+            source,
+            lock_src,
+        ) = c.borrow().unwrap();
         let source = if SendMessageW(source, CB_GETCURSEL, None, None).0 == 1 {
             PosterSource::Trakt
         } else {
             PosterSource::Letterboxd
+        };
+        let lockscreen_source = match SendMessageW(lock_src, CB_GETCURSEL, None, None).0 {
+            1 => Some(PosterSource::Letterboxd),
+            2 => Some(PosterSource::Trakt),
+            _ => None,
         };
         let enabled = SendMessageW(enable_check, BM_GETCHECK, None, None).0 as u32 == BST_CHECKED.0;
         let username = get_text(u);
@@ -212,6 +231,7 @@ fn get_current_config() -> Config {
             poster_count,
             style,
             set_lockscreen,
+            lockscreen_source,
             lockscreen_username,
         }
     })
@@ -290,8 +310,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             can_btn,
                             prog,
                             source,
+                            lock_src,
                         ) = c.borrow().unwrap();
                         let _ = EnableWindow(source, false);
+                        let _ = EnableWindow(lock_src, false);
                         let _ = EnableWindow(enable_check, false);
                         let _ = EnableWindow(u, false);
                         let _ = EnableWindow(style, false);
@@ -387,7 +409,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     && !REAL_PROGRESS.with(|r| *r.borrow())
                 {
                     CTRLS.with(|c| {
-                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, _)) = c.borrow().as_ref()
+                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, ..)) =
+                            c.borrow().as_ref()
                         {
                             let pos = SendMessageW(*bar, PBM_GETPOS, None, None).0 as i32;
                             let next = if pos + PROGRESS_STEP > 100 {
@@ -417,7 +440,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if is_newer {
                     REAL_PROGRESS.with(|r| *r.borrow_mut() = true);
                     CTRLS.with(|c| {
-                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, _)) = c.borrow().as_ref()
+                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, ..)) =
+                            c.borrow().as_ref()
                         {
                             let _ = SendMessageW(
                                 *bar,
@@ -469,8 +493,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         can_btn,
                         prog,
                         source,
+                        lock_src,
                     ) = c.borrow().unwrap();
                     let _ = EnableWindow(source, true);
+                    let _ = EnableWindow(lock_src, true);
                     let _ = EnableWindow(enable_check, true);
                     let _ = EnableWindow(u, true);
                     let _ = EnableWindow(style, true);
@@ -1050,22 +1076,39 @@ pub fn show(owner: HWND, current: &Config) -> Option<Config> {
             None,
         );
 
+        // Same two-column shape as the wallpaper group: the lock screen can
+        // follow the desktop, or pick its own service, so a Trakt wall on the
+        // desktop and a Letterboxd one on the lock screen don't force two
+        // copies of the same UI.
+        let lock_source_index = match current.lockscreen_source {
+            None => 0,
+            Some(PosterSource::Letterboxd) => 1,
+            Some(PosterSource::Trakt) => 2,
+        };
+        label(dlg, instance, w!("Source:"), INDENT, 338, SOURCE_W, 16);
+        let hwnd_lock_source = choice_combo(
+            dlg,
+            instance,
+            ["Same as desktop", "Letterboxd", "Trakt"],
+            lock_source_index,
+            (INDENT, 356, SOURCE_W, 120),
+        );
         label(
             dlg,
             instance,
-            w!("Lock screen username (leave empty to use same):"),
-            INDENT,
+            w!("Username (empty = same):"),
+            username_x,
             338,
-            field_w,
+            username_w,
             16,
         );
         let hwnd_lock_user = edit(
             dlg,
             instance,
             &current.lockscreen_username,
-            INDENT,
+            username_x,
             356,
-            field_w,
+            username_w,
             24,
         );
 
@@ -1179,6 +1222,7 @@ pub fn show(owner: HWND, current: &Config) -> Option<Config> {
                 hwnd_cancel,
                 hwnd_progress,
                 hwnd_source,
+                hwnd_lock_source,
             ))
         });
 

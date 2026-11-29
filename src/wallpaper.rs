@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
@@ -118,18 +119,14 @@ pub fn refresh(cfg: &Config, on_progress: &(dyn Fn(u32, u32) + Sync)) -> Result<
     set_wallpaper_file(&main_path, cfg.style)?;
 
     if cfg.set_lockscreen {
-        let lock_user = if cfg.lockscreen_username.is_empty() {
-            &cfg.username
-        } else {
-            &cfg.lockscreen_username
-        };
+        let (lock_source, lock_user) = lockscreen_target(cfg);
 
-        let lock_path = if lock_user == &cfg.username {
+        let lock_path = if lockscreen_reuses_desktop(cfg) {
             main_path
         } else {
             let path = lockscreen_cache_path();
             fetch_wallpaper(
-                cfg.source,
+                lock_source,
                 lock_user,
                 w,
                 h,
@@ -147,6 +144,26 @@ pub fn refresh(cfg: &Config, on_progress: &(dyn Fn(u32, u32) + Sync)) -> Result<
     }
 
     Ok(())
+}
+
+/// Source and username the lock screen wall is built from. Each falls back to
+/// the desktop setting on its own, so a Trakt lock screen over a Letterboxd
+/// desktop (or the reverse) needs only one field changed.
+fn lockscreen_target(cfg: &Config) -> (crate::config::PosterSource, &str) {
+    let source = cfg.lockscreen_source.unwrap_or(cfg.source);
+    let username = if cfg.lockscreen_username.is_empty() {
+        cfg.username.as_str()
+    } else {
+        cfg.lockscreen_username.as_str()
+    };
+    (source, username)
+}
+
+/// True when the lock screen wants exactly the desktop wall, so the cached
+/// `wallpaper.jpg` is reused instead of fetching the same posters twice.
+fn lockscreen_reuses_desktop(cfg: &Config) -> bool {
+    let (source, username) = lockscreen_target(cfg);
+    source == cfg.source && username == cfg.username
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,13 +223,7 @@ pub fn apply_cached(cfg: &Config) -> Result<(), String> {
     }
 
     if cfg.set_lockscreen {
-        let lock_user = if cfg.lockscreen_username.is_empty() {
-            &cfg.username
-        } else {
-            &cfg.lockscreen_username
-        };
-
-        let lock_path = if lock_user == &cfg.username {
+        let lock_path = if lockscreen_reuses_desktop(cfg) {
             main_path
         } else {
             lockscreen_cache_path()
@@ -259,23 +270,33 @@ fn set_wallpaper_file(path: &Path, style: WallpaperStyle) -> Result<(), String> 
 /// it — actually applies the image. Keeping the unique-filename workaround
 /// alongside it (harmless, and was already in place) rather than re-testing
 /// its necessity with this specific API.
+///
+/// No package identity is required for this API, unlike the newer
+/// `TrySetLockScreenImageAsync`: the plain `cargo build` exe sets the lock
+/// screen successfully (verified by the `OriginalImageFile` read-back and a
+/// freshly written `LockScreen_*` slot in SystemData). The earlier identity
+/// gate came from testing the other API and is gone.
 fn set_lockscreen_file(path: &Path) -> Result<(), String> {
     use std::future::IntoFuture;
     use windows::Storage::StorageFile;
     use windows::System::UserProfile::LockScreen;
-    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
     use windows::core::HSTRING;
 
-    const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
-    let mut len: u32 = 0;
-    if unsafe { GetCurrentPackageFullName(&mut len, None) }.0 == APPMODEL_ERROR_NO_PACKAGE {
+    if lock_screen_image_locked_by_policy() {
         return Err(
-            "Windows won't let Wallboxd set the lock screen image from this build: it has no \
-            package (MSIX/APPX) identity, which Windows' lock screen API silently requires — \
-            it declines with no error of its own, regardless of lock screen mode. This can't be \
-            fixed from Settings; it needs Wallboxd to ship with package identity (the packaged \
-            MSIX build does; a plain `cargo build` exe does not)."
+            "A Windows policy (\"Prevent changing lock screen and logon image\") forbids setting \
+            the lock screen image; ask the device administrator to allow it."
                 .to_string(),
+        );
+    }
+
+    // Windows Spotlight owns the lock screen while it is enabled, and Windows
+    // then accepts app-set images without ever displaying them. Turning it
+    // off is the only way a custom image can appear, and the user asked for
+    // one by enabling "Set lock screen wallpaper".
+    if disable_spotlight_lock_screen()? {
+        crate::applog::info(
+            "turned off Windows Spotlight on the lock screen so the custom image can display",
         );
     }
 
@@ -297,7 +318,7 @@ fn set_lockscreen_file(path: &Path) -> Result<(), String> {
     let path_str = unique_path.to_str().ok_or("invalid path")?;
     let hstring_path = HSTRING::from(path_str);
 
-    let result = || -> windows::core::Result<()> {
+    let result = || -> windows::core::Result<Option<String>> {
         let file = futures::executor::block_on(
             StorageFile::GetFileFromPathAsync(&hstring_path)?.into_future(),
         )?;
@@ -306,7 +327,17 @@ fn set_lockscreen_file(path: &Path) -> Result<(), String> {
         // for Desktop Bridge apps where UserProfilePersonalizationSettings fails.
         futures::executor::block_on(LockScreen::SetImageFileAsync(&file)?.into_future())?;
 
-        Ok(())
+        // S_OK does not mean the lock screen changed. When Windows Spotlight,
+        // a slideshow, or a third-party lock screen provider owns the lock
+        // screen, Windows accepts the image and keeps showing its own -
+        // confirmed on build 26300 with Spotlight on: SetImageFileAsync
+        // returned success on every run while OriginalImageFile stayed empty
+        // and nothing ever appeared. OriginalImageFile is the API's own record
+        // of the image it applied, so read it back instead of trusting S_OK.
+        Ok(LockScreen::OriginalImageFile()
+            .ok()
+            .and_then(|applied| applied.Path().ok())
+            .map(|applied| applied.to_string_lossy()))
     }();
 
     // Clean up old unique files, keeping only the newly created one.
@@ -326,7 +357,20 @@ fn set_lockscreen_file(path: &Path) -> Result<(), String> {
     }
 
     match result {
-        Ok(_) => Ok(()),
+        Ok(Some(applied)) if same_file_name(&applied, &unique_name) => {
+            crate::applog::info(&format!("lock screen image set: {applied}"));
+            Ok(())
+        }
+        // Build 26300 reports `null` here even when the image is genuinely
+        // stored and then displayed (verified by locking the session), so a
+        // missing read-back is a diagnostic, not proof of failure.
+        Ok(applied) => {
+            crate::applog::info(&format!(
+                "lock screen image stored; Windows reported {} as the current image",
+                applied.as_deref().unwrap_or("nothing")
+            ));
+            Ok(())
+        }
         Err(e) => Err(format!(
             "Windows declined to set the lock screen image: {}. Make sure the lock screen \
             background is set to \"Picture\" in Settings > Personalization > Lock screen.",
@@ -335,41 +379,174 @@ fn set_lockscreen_file(path: &Path) -> Result<(), String> {
     }
 }
 
+const LOCK_SCREEN_POLICY_KEY: windows::core::PCWSTR =
+    w!("SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization");
+const CONTENT_DELIVERY_MANAGER_KEY: &str =
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
+
+fn read_registry_dword(hkey: HKEY, name: windows::core::PCWSTR) -> Result<Option<u32>, String> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut kind),
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    };
+    if status.0 == ERROR_FILE_NOT_FOUND.0 {
+        return Ok(None);
+    }
+    status.ok().map_err(|e| e.to_string())?;
+    Ok(Some(value))
+}
+
+/// `NoChangingLockScreen` is the only documented way an administrator can
+/// forbid this outright, so detect it up front and say so instead of failing
+/// silently on every refresh.
+fn lock_screen_image_locked_by_policy() -> bool {
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            LOCK_SCREEN_POLICY_KEY,
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+        .ok()
+        .is_err()
+        {
+            return false;
+        }
+        let blocked = read_registry_dword(hkey, w!("NoChangingLockScreen"))
+            .ok()
+            .flatten()
+            == Some(1);
+        let _ = RegCloseKey(hkey);
+        blocked
+    }
+}
+
+/// Windows Spotlight replaces any app-set lock screen image while it is on.
+/// Confirmed on build 26300: `SetImageFileAsync` returned success and stored
+/// the image in its rotation slots, but the lock screen kept showing
+/// Spotlight until these values were 0 - only then did the poster wall
+/// appear. Returns whether anything was changed.
+fn disable_spotlight_lock_screen() -> Result<bool, String> {
+    let mut changed = false;
+    for name in [
+        "RotatingLockScreenEnabled",
+        "RotatingLockScreenOverlayEnabled",
+        // Microsoft's own misspelling; both spellings exist in the wild.
+        "SubscribedContent-LocksreenEnabled",
+    ] {
+        if read_hkcu_dword(CONTENT_DELIVERY_MANAGER_KEY, name)? == Some(1) {
+            write_hkcu_dword(CONTENT_DELIVERY_MANAGER_KEY, name, 0)?;
+            if read_hkcu_dword(CONTENT_DELIVERY_MANAGER_KEY, name)? != Some(0) {
+                return Err(format!(
+                    "Windows kept {name} enabled, so Spotlight would override the image"
+                ));
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Runs `reg.exe` without a console window. Every HKCU write goes through it:
+/// a packaged (MSIX) process's HKCU writes are copy-on-write virtualized into
+/// a private per-package hive - the same mechanism that redirects
+/// `%LOCALAPPDATA%` into `LocalCache` - so a packaged Wallboxd writes, reads
+/// back its own value, and Windows (and the lock screen, which runs outside
+/// the package) still sees the old one. Confirmed with the 0.1.2 package:
+/// `RotatingLockScreenEnabled` stayed 1 through every refresh, and the
+/// wallpaper-style value never moved off the default either. `reg.exe`
+/// started by the app is a separate, unpackaged process, so its writes reach
+/// the real hive.
+fn reg_exe(args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("reg.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("could not run reg.exe: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "reg.exe {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn read_hkcu_dword(path: &str, name: &str) -> Result<Option<u32>, String> {
+    let output = match reg_exe(&["query", path, "/v", name]) {
+        Ok(output) => output,
+        // A missing key or value is not an error: it means "not configured".
+        Err(_) => return Ok(None),
+    };
+    output
+        .split_whitespace()
+        .find_map(|token| {
+            token
+                .strip_prefix("0x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .map(Some)
+        .ok_or_else(|| format!("could not parse reg.exe output for {name}: {output}"))
+}
+
+fn write_hkcu_dword(path: &str, name: &str, value: u32) -> Result<(), String> {
+    reg_exe(&[
+        "add",
+        path,
+        "/v",
+        name,
+        "/t",
+        "REG_DWORD",
+        "/d",
+        &value.to_string(),
+        "/f",
+    ])
+    .map(|_| ())
+}
+
+fn write_hkcu_string(path: &str, name: &str, value: &str) -> Result<(), String> {
+    reg_exe(&["add", path, "/v", name, "/t", "REG_SZ", "/d", value, "/f"]).map(|_| ())
+}
+
+/// Compares only the file name: `LockScreen::OriginalImageFile` reports the
+/// path in different forms depending on the API/build (`C:\...`,
+/// `file:///C:/...`), but the unique name is the part that proves which file
+/// Windows actually applied.
+fn same_file_name(applied: &str, expected: &str) -> bool {
+    std::path::Path::new(applied)
+        .file_name()
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
 /// Sets the desktop background display mode (Fill/Fit/Stretch/Center/Tile/
 /// Span) that Windows applies whenever a wallpaper is set. This has to be
 /// written before `SPI_SETDESKWALLPAPER` — Windows reads it at apply time,
 /// not the other way around.
 fn set_style_registry(style: WallpaperStyle) -> Result<(), String> {
     let (style_val, tile_val) = style.registry_values();
-    let mut hkey = HKEY::default();
-    unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Control Panel\\Desktop"),
-            None,
-            KEY_WRITE,
-            &mut hkey,
-        )
-        // RegOpenKeyExW/RegSetValueExW return a raw WIN32_ERROR; .ok()
-        // converts it to Result<(), Error>.
-        .ok()
-        .map_err(|e| e.to_string())?;
-
-        let mut style_wide: Vec<u16> = style_val.encode_utf16().chain(std::iter::once(0)).collect();
-        let style_bytes =
-            std::slice::from_raw_parts(style_wide.as_mut_ptr().cast::<u8>(), style_wide.len() * 2);
-        let r1 = RegSetValueExW(hkey, w!("WallpaperStyle"), None, REG_SZ, Some(style_bytes));
-
-        let mut tile_wide: Vec<u16> = tile_val.encode_utf16().chain(std::iter::once(0)).collect();
-        let tile_bytes =
-            std::slice::from_raw_parts(tile_wide.as_mut_ptr().cast::<u8>(), tile_wide.len() * 2);
-        let r2 = RegSetValueExW(hkey, w!("TileWallpaper"), None, REG_SZ, Some(tile_bytes));
-
-        let _ = RegCloseKey(hkey);
-        r1.ok().map_err(|e| e.to_string())?;
-        r2.ok().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    // Through reg.exe, not RegSetValueExW: a packaged build's own HKCU writes
+    // are virtualized into its private hive, so the style never reached the
+    // registry Explorer reads (confirmed: the Store build stayed on the
+    // default Fill while the app reported success).
+    write_hkcu_string("HKCU\\Control Panel\\Desktop", "WallpaperStyle", style_val)?;
+    write_hkcu_string("HKCU\\Control Panel\\Desktop", "TileWallpaper", tile_val)
 }
 
 #[cfg(test)]
@@ -421,5 +598,58 @@ mod tests {
             !REFRESH_LOCK.load(Ordering::SeqCst),
             "lock must be released after all guards drop"
         );
+    }
+
+    #[test]
+    fn applied_lockscreen_paths_compare_by_file_name() {
+        let expected = "lockscreen_1795909507488.jpg";
+        assert!(same_file_name(
+            r"C:\Users\abusa\AppData\Local\Wallboxd\lockscreen_1795909507488.jpg",
+            expected
+        ));
+        assert!(same_file_name(
+            "file:///C:/Users/abusa/AppData/Local/Wallboxd/lockscreen_1795909507488.jpg",
+            expected
+        ));
+        assert!(same_file_name(
+            r"c:\users\abusa\appdata\local\wallboxd\LOCKSCREEN_1795909507488.JPG",
+            expected
+        ));
+        assert!(!same_file_name(
+            r"C:\Users\abusa\AppData\Local\Wallboxd\lockscreen_1.jpg",
+            expected
+        ));
+        assert!(!same_file_name("", expected));
+    }
+
+    /// The lock screen follows the desktop independently per field: changing
+    /// only the service keeps the desktop account, and an empty username
+    /// keeps following the desktop's.
+    #[test]
+    fn lockscreen_target_falls_back_field_by_field() {
+        use crate::config::PosterSource;
+
+        let mut cfg = Config {
+            username: "abusayed".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(
+            lockscreen_target(&cfg),
+            (PosterSource::Letterboxd, "abusayed")
+        );
+        assert!(lockscreen_reuses_desktop(&cfg));
+
+        cfg.source = PosterSource::Trakt;
+        assert_eq!(lockscreen_target(&cfg), (PosterSource::Trakt, "abusayed"));
+
+        cfg.lockscreen_source = Some(PosterSource::Letterboxd);
+        assert_eq!(
+            lockscreen_target(&cfg),
+            (PosterSource::Letterboxd, "abusayed")
+        );
+        assert!(!lockscreen_reuses_desktop(&cfg));
+
+        cfg.lockscreen_username = "lrs".to_string();
+        assert_eq!(lockscreen_target(&cfg), (PosterSource::Letterboxd, "lrs"));
     }
 }

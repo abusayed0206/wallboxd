@@ -36,7 +36,8 @@ enable it, your lock screen), sized to your primary monitor.
   every poster kept at its true aspect ratio - no cropping or stretching
 - Configurable refresh interval (minimum 5 minutes)
 - Wallpaper style: Fill, Fit, Stretch, Center, Tile, Span
-- Optional lock screen - same poster wall, or a different Letterboxd user's
+- Optional lock screen - the same poster wall, or its own service and
+  username (e.g. a Trakt wall over a Letterboxd desktop)
 - Optional start-with-Windows autostart
 - Live progress while refreshing ("Fetching posters (12/24)...") instead of a
   frozen-looking dialog - poster downloads run concurrently, so a full 4K
@@ -83,9 +84,9 @@ from source:
 cargo build --release --locked
 ```
 
-The binary lands at `target/release/Wallboxd.exe` - no installer needed for
-the plain exe. An MSIX package (required for the lock screen feature, and
-for Microsoft Store distribution) can also be built - see
+The binary lands at `target/release/Wallboxd.exe` - no installer needed, and
+it can set both the desktop wallpaper and the lock screen. An MSIX package
+(for Microsoft Store distribution) can also be built - see
 [`packaging/README.md`](packaging/README.md).
 
 ## Usage
@@ -96,6 +97,10 @@ for Microsoft Store distribution) can also be built - see
 3. Select **Letterboxd** or **Trakt**, enter your username for that service, and pick a wallpaper style and refresh
    interval, and toggle autostart as you like. Press **OK**.
 4. The first refresh fetches and applies your poster wall.
+5. To use the lock screen too, tick **Set lock screen wallpaper**. It can
+   follow the desktop or use its own service and username. Wallboxd turns off
+   Windows Spotlight's lock screen, because Spotlight overrides any app-set
+   image - Windows accepts the image and keeps showing its own.
 
 The tray menu offers **Refresh now** / **Settings...** / **Exit**.
 

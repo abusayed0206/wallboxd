@@ -78,6 +78,10 @@ pub struct Config {
     pub style: WallpaperStyle,
     #[serde(default)]
     pub set_lockscreen: bool,
+    /// Poster source for the lock screen; `None` follows `source`, so the
+    /// common case (one account for both walls) stays a single choice.
+    #[serde(default)]
+    pub lockscreen_source: Option<PosterSource>,
     #[serde(default)]
     pub lockscreen_username: String,
 }
@@ -93,6 +97,7 @@ impl Default for Config {
             poster_count: None,
             style: WallpaperStyle::default(),
             set_lockscreen: false,
+            lockscreen_source: None,
             lockscreen_username: String::new(),
         }
     }

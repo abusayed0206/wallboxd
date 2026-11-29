@@ -6,14 +6,15 @@ identity** via Desktop Bridge (`EntryPoint="Windows.FullTrustApplication"` +
 just wrapped so Windows treats it as an identified app instead of a bare
 `.exe`.
 
-This isn't cosmetic: Windows' lock screen APIs require package identity -
-confirmed by testing the unpackaged build directly (`GetCurrentPackageFullName`
-returns `APPMODEL_ERROR_NO_PACKAGE`), which is why the plain `.exe` build
-can't set the lock screen at all. Package identity alone wasn't quite enough,
-though - the newer `UserProfilePersonalizationSettings.TrySetLockScreenImageAsync`
-API still silently declined even with identity present; the app uses the
-older `LockScreen.SetImageFileAsync` API instead, which is confirmed working.
-See the main `AGENTS.md`'s "Lock screen" section for the full investigation.
+Packaging is about Store distribution, not the lock screen: the plain `.exe`
+sets the lock screen too, because the app uses the older
+`LockScreen.SetImageFileAsync` API, which works without package identity
+(only the newer `UserProfilePersonalizationSettings.TrySetLockScreenImageAsync`
+demanded it). What packaging *does* change is HKCU: a packaged process's
+registry writes are virtualized into a private per-package hive, so the app
+writes the wallpaper style and the Spotlight lock-screen switch through a
+child `reg.exe` process, whose writes reach the real hive. See `AGENTS.md`'s
+"Lock screen" section for the full investigation.
 
 ## Product identity
 
@@ -31,7 +32,7 @@ edit them:
 | Store URL | https://apps.microsoft.com/detail/9N8JQGG8R5MQ |
 | MSA App Id | `ad18f3ac-70a9-44d4-bbf8-fd9f9596f08b` - not currently wired into anything (no Microsoft Account/notification features exist yet); recorded here so it isn't lost if that changes later |
 
-`AppxManifest.xml`'s `Version` (`0.1.1.0`) should track `Cargo.toml`'s
+`AppxManifest.xml`'s `Version` (`0.1.3.0`) should track `Cargo.toml`'s
 `version` - bump both together. `release.yml` enforces this: it fails the
 release if the tag doesn't match `Cargo.toml`, or if `Cargo.toml` doesn't
 match this file's `Version` (minus the trailing `.0`).
