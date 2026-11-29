@@ -49,6 +49,18 @@ jobs:
             exit 1
           }
 
+      # A build without the client ID compiles, but its Trakt source fails for
+      # every user at refresh time, so fail the release here instead.
+      - name: Check the Trakt client ID is configured
+        shell: pwsh
+        env:
+          TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID }}
+        run: |
+          if (-not $env:TRAKT_CLIENT_ID) {
+            Write-Error "Set the repository Actions variable TRAKT_CLIENT_ID (the public Trakt app client ID) so release builds ship a working Trakt source."
+            exit 1
+          }
+
       - name: Build (release)
         env:
           TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID }}

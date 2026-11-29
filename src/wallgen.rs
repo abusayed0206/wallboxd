@@ -348,6 +348,9 @@ mod tests {
         .expect("generate a wallpaper from the public lrs Trakt history");
         let wallpaper = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((wallpaper.width(), wallpaper.height()), (1920, 1080));
+        let output = std::path::Path::new("target/test-artifacts");
+        std::fs::create_dir_all(output).unwrap();
+        std::fs::write(output.join("trakt-live-wallpaper.jpg"), jpeg).unwrap();
     }
 
     #[test]
