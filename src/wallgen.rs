@@ -1,4 +1,4 @@
-//! Composites a Letterboxd poster wall in-process: layout math
+//! Composites a poster wall in-process: layout math
 //! (`poster_layout`), fetching, resizing, and edge-fill compositing, all
 //! backed by the `image` crate.
 //!
@@ -9,6 +9,7 @@
 //! (`POSTER_FETCH_WORKERS`) and reports progress via `on_progress` so callers
 //! can drive a real progress bar instead of a fake animation.
 
+use crate::config::PosterSource;
 use crate::poster_layout::{self, PosterLayout};
 use crate::wallerror::WallError;
 use image::{ImageBuffer, Rgb, RgbImage, imageops::FilterType};
@@ -34,22 +35,28 @@ const POSTER_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const POSTER_FETCH_WORKERS: usize = 8;
 
 fn fetch_and_resize_poster(
+    source: PosterSource,
     poster_url: &str,
     target_w: u32,
     target_h: u32,
     client: &reqwest::blocking::Client,
 ) -> Option<RgbImage> {
-    let sized_url = poster_layout::sized_poster_url(poster_url, target_h);
-    let bytes = client
-        .get(&sized_url)
-        .timeout(POSTER_FETCH_TIMEOUT)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .bytes()
-        .ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?;
+    let decoded = match source {
+        PosterSource::Trakt => crate::trakt::load_poster(poster_url, client, POSTER_FETCH_TIMEOUT)?,
+        PosterSource::Letterboxd => {
+            let sized_url = poster_layout::sized_poster_url(poster_url, target_h);
+            let bytes = client
+                .get(&sized_url)
+                .timeout(POSTER_FETCH_TIMEOUT)
+                .send()
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .bytes()
+                .ok()?;
+            image::load_from_memory(&bytes).ok()?
+        }
+    };
     Some(image::imageops::resize(
         &decoded.to_rgb8(),
         target_w,
@@ -64,6 +71,7 @@ fn fetch_and_resize_poster(
 /// worker thread finished it — callers relying on this for UI updates must
 /// tolerate out-of-order/concurrent calls).
 fn fetch_all_posters(
+    source: PosterSource,
     entries: &[Option<String>],
     core_count: u32,
     poster_w: u32,
@@ -86,10 +94,9 @@ fn fetch_all_posters(
                 loop {
                     let idx = { queue.lock().unwrap().pop_front() };
                     let Some(idx) = idx else { break };
-                    let img = entries
-                        .get(idx)
-                        .and_then(|o| o.as_deref())
-                        .and_then(|url| fetch_and_resize_poster(url, poster_w, poster_h, client));
+                    let img = entries.get(idx).and_then(|o| o.as_deref()).and_then(|url| {
+                        fetch_and_resize_poster(source, url, poster_w, poster_h, client)
+                    });
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     on_progress(n, total as u32);
                     let _ = tx.send((idx, img));
@@ -110,6 +117,7 @@ fn fetch_all_posters(
 /// straight to disk. `on_progress(done, total)` fires as poster tiles finish
 /// fetching (see `fetch_all_posters`); pass `&|_, _| {}` to ignore.
 pub fn generate(
+    source: PosterSource,
     username: &str,
     w: u32,
     h: u32,
@@ -117,10 +125,17 @@ pub fn generate(
     client: &reqwest::blocking::Client,
     on_progress: &(dyn Fn(u32, u32) + Sync),
 ) -> Result<Vec<u8>, WallError> {
-    let entries = crate::letterboxd::fetch_diary_posters(username, client)?;
+    let entries = match source {
+        PosterSource::Letterboxd => crate::letterboxd::fetch_diary_posters(username, client)?,
+        PosterSource::Trakt => crate::trakt::fetch_posters(
+            username,
+            poster_count.unwrap_or(MAX_TILES).clamp(1, MAX_TILES) as usize,
+            client,
+        )?,
+    };
     if entries.is_empty() {
         return Err(WallError::Other(format!(
-            "No diary entries found for '{username}'"
+            "No posters found for '{username}'"
         )));
     }
 
@@ -135,7 +150,8 @@ pub fn generate(
     let poster_w = layout.poster_w.round() as u32;
     let poster_h = layout.poster_h.round() as u32;
 
-    let mut posters = fetch_all_posters(
+    let posters = fetch_all_posters(
+        source,
         &entries,
         layout.core_count,
         poster_w,
@@ -152,6 +168,15 @@ pub fn generate(
     // so treat it as a failure instead - retryable, since it's almost
     // certainly the same transient condition `fetch_wallpaper`'s retry loop
     // already handles for the RSS fetch.
+    compose_wall((w, h), &layout, posters, username)
+}
+
+fn compose_wall(
+    (w, h): (u32, u32),
+    layout: &PosterLayout,
+    mut posters: Vec<Option<RgbImage>>,
+    username: &str,
+) -> Result<Vec<u8>, WallError> {
     let succeeded = posters.iter().filter(|p| p.is_some()).count();
     if layout.core_count > 0 && succeeded == 0 {
         return Err(WallError::Network(format!(
@@ -161,6 +186,7 @@ pub fn generate(
     }
 
     let mut canvas: RgbImage = ImageBuffer::from_pixel(w, h, Rgb([255, 255, 255]));
+    let poster_h = layout.poster_h.round() as u32;
     let strip_w = layout.strip_w.round() as u32;
     // Row -> that row's edge-column poster (already resized), kept alive for
     // edge-fill reuse below instead of re-fetching the same poster twice.
@@ -169,7 +195,7 @@ pub fn generate(
     composite_core_grid(
         &mut canvas,
         &mut posters,
-        &layout,
+        layout,
         poster_h,
         strip_w,
         &mut edge_col_images,
@@ -275,6 +301,54 @@ fn encode_jpeg(canvas: &RgbImage) -> Result<Vec<u8>, WallError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn lrs_preview_from_dashboard_snapshot() {
+        let input = std::env::temp_dir().join("wallboxd-lrs-preview");
+        let width = 1920;
+        let height = 1080;
+        let rows = poster_layout::rows_for_count(width, height, 21).unwrap();
+        let layout = poster_layout::compute_edge_fill_layout(width, height, rows);
+        assert_eq!(layout.core_count, 10);
+        let posters = (0..layout.core_count)
+            .map(|i| {
+                let image = image::open(input.join(format!("poster-{i}.jpg"))).unwrap();
+                Some(image::imageops::resize(
+                    &image.to_rgb8(),
+                    layout.poster_w.round() as u32,
+                    layout.poster_h.round() as u32,
+                    FilterType::Lanczos3,
+                ))
+            })
+            .collect();
+        let bytes = compose_wall((width, height), &layout, posters, "lrs").unwrap();
+        let output = std::path::Path::new("target/test-artifacts");
+        std::fs::create_dir_all(output).unwrap();
+        std::fs::write(output.join("lrs-wallpaper.jpg"), bytes).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires live Trakt access and a configured TRAKT_CLIENT_ID"]
+    fn trakt_live_lrs() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("Wallboxd/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap();
+        let jpeg = generate(
+            PosterSource::Trakt,
+            "lrs",
+            1920,
+            1080,
+            Some(24),
+            &client,
+            &|_, _| {},
+        )
+        .expect("generate a wallpaper from the public lrs Trakt history");
+        let wallpaper = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((wallpaper.width(), wallpaper.height()), (1920, 1080));
+    }
 
     #[test]
     fn blank_detection_rejects_white_and_accepts_a_real_wall() {

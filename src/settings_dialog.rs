@@ -1,4 +1,4 @@
-use crate::config::{Config, WallpaperStyle};
+use crate::config::{Config, PosterSource, WallpaperStyle};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -44,7 +44,7 @@ thread_local! {
     /// 96-DPI design units and goes through `s()` before reaching Win32.
     static DPI: Cell<u32> = const { Cell::new(96) };
     #[allow(clippy::type_complexity)]
-    static CTRLS: RefCell<Option<(HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND)>> = const { RefCell::new(None) };
+    static CTRLS: RefCell<Option<(HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND, HWND)>> = const { RefCell::new(None) };
     static REFRESHING: RefCell<bool> = const { RefCell::new(false) };
     // The config the dialog was opened with, so a "Refresh Now" preview
     // (which applies the *unsaved, edited* config to the real desktop/lock
@@ -170,8 +170,13 @@ fn apply_font(hwnd: HWND) {
 
 fn get_current_config() -> Config {
     CTRLS.with(|c| unsafe {
-        let (enable_check, u, style, i, count_hwnd, a, l_check, l_user, _, _, _, _) =
+        let (enable_check, u, style, i, count_hwnd, a, l_check, l_user, _, _, _, _, source) =
             c.borrow().unwrap();
+        let source = if SendMessageW(source, CB_GETCURSEL, None, None).0 == 1 {
+            PosterSource::Trakt
+        } else {
+            PosterSource::Letterboxd
+        };
         let enabled = SendMessageW(enable_check, BM_GETCHECK, None, None).0 as u32 == BST_CHECKED.0;
         let username = get_text(u);
         let sel_interval = SendMessageW(i, CB_GETCURSEL, None, None).0 as i32;
@@ -200,6 +205,7 @@ fn get_current_config() -> Config {
         };
         Config {
             enabled,
+            source,
             username,
             interval_minutes: interval,
             autostart,
@@ -283,7 +289,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             ok_btn,
                             can_btn,
                             prog,
+                            source,
                         ) = c.borrow().unwrap();
+                        let _ = EnableWindow(source, false);
                         let _ = EnableWindow(enable_check, false);
                         let _ = EnableWindow(u, false);
                         let _ = EnableWindow(style, false);
@@ -379,7 +387,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     && !REAL_PROGRESS.with(|r| *r.borrow())
                 {
                     CTRLS.with(|c| {
-                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar)) = c.borrow().as_ref() {
+                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, _)) = c.borrow().as_ref()
+                        {
                             let pos = SendMessageW(*bar, PBM_GETPOS, None, None).0 as i32;
                             let next = if pos + PROGRESS_STEP > 100 {
                                 0
@@ -408,7 +417,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if is_newer {
                     REAL_PROGRESS.with(|r| *r.borrow_mut() = true);
                     CTRLS.with(|c| {
-                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar)) = c.borrow().as_ref() {
+                        if let Some((_, _, _, _, _, _, _, _, _, _, _, bar, _)) = c.borrow().as_ref()
+                        {
                             let _ = SendMessageW(
                                 *bar,
                                 PBM_SETRANGE32,
@@ -458,7 +468,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         ok_btn,
                         can_btn,
                         prog,
+                        source,
                     ) = c.borrow().unwrap();
+                    let _ = EnableWindow(source, true);
                     let _ = EnableWindow(enable_check, true);
                     let _ = EnableWindow(u, true);
                     let _ = EnableWindow(style, true);
@@ -763,14 +775,12 @@ fn group_box(
     }
 }
 
-fn style_combo(
+fn choice_combo(
     parent: HWND,
     instance: windows::Win32::Foundation::HMODULE,
-    current: WallpaperStyle,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    labels: impl IntoIterator<Item = &'static str>,
+    selected: usize,
+    (x, y, w, h): (i32, i32, i32, i32),
 ) -> HWND {
     unsafe {
         let hwnd = CreateWindowExW(
@@ -792,12 +802,8 @@ fn style_combo(
         )
         .unwrap();
         apply_font(hwnd);
-        for style in WallpaperStyle::ALL {
-            let wide: Vec<u16> = style
-                .label()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+        for label in labels {
+            let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SendMessageW(
                 hwnd,
                 CB_ADDSTRING,
@@ -805,11 +811,7 @@ fn style_combo(
                 Some(LPARAM(wide.as_ptr() as isize)),
             );
         }
-        let idx = WallpaperStyle::ALL
-            .iter()
-            .position(|s| *s == current)
-            .unwrap_or(0);
-        let _ = SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(idx)), None);
+        let _ = SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(selected)), None);
         hwnd
     }
 }
@@ -922,18 +924,45 @@ pub fn show(owner: HWND, current: &Config) -> Option<Config> {
         );
 
         // --- "Letterboxd" group: account + wallpaper generation settings ---
-        group_box(dlg, instance, w!("Letterboxd"), MARGIN, 44, content_w, 232);
+        group_box(
+            dlg,
+            instance,
+            w!("Wallpaper source"),
+            MARGIN,
+            44,
+            content_w,
+            232,
+        );
 
+        const SOURCE_W: i32 = 116;
+        let username_x = INDENT + SOURCE_W + 12;
+        let username_w = field_w - SOURCE_W - 12;
+        label(dlg, instance, w!("Service:"), INDENT, 66, SOURCE_W, 16);
+        let hwnd_source = choice_combo(
+            dlg,
+            instance,
+            ["Letterboxd", "Trakt"],
+            usize::from(current.source == PosterSource::Trakt),
+            (INDENT, 84, SOURCE_W, 100),
+        );
         label(
             dlg,
             instance,
-            w!("Letterboxd username:"),
-            INDENT,
+            w!("Username:"),
+            username_x,
             66,
-            field_w,
+            username_w,
             16,
         );
-        let hwnd_user = edit(dlg, instance, &current.username, INDENT, 84, field_w, 24);
+        let hwnd_user = edit(
+            dlg,
+            instance,
+            &current.username,
+            username_x,
+            84,
+            username_w,
+            24,
+        );
 
         label(
             dlg,
@@ -944,7 +973,17 @@ pub fn show(owner: HWND, current: &Config) -> Option<Config> {
             field_w,
             16,
         );
-        let hwnd_style = style_combo(dlg, instance, current.style, INDENT, 136, field_w, 120);
+        let style_index = WallpaperStyle::ALL
+            .iter()
+            .position(|style| *style == current.style)
+            .unwrap_or(0);
+        let hwnd_style = choice_combo(
+            dlg,
+            instance,
+            WallpaperStyle::ALL.map(WallpaperStyle::label),
+            style_index,
+            (INDENT, 136, field_w, 120),
+        );
 
         label(
             dlg,
@@ -1139,6 +1178,7 @@ pub fn show(owner: HWND, current: &Config) -> Option<Config> {
                 hwnd_ok,
                 hwnd_cancel,
                 hwnd_progress,
+                hwnd_source,
             ))
         });
 

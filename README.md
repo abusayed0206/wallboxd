@@ -5,7 +5,7 @@
 <h1 align="center">Wallboxd</h1>
 
 <p align="center">
-  Turns your Letterboxd diary into your Windows desktop wallpaper and lock screen.
+  Turns your Letterboxd diary or Trakt movie history into your Windows desktop wallpaper and lock screen.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 ---
 
 Wallboxd runs quietly in the system tray. On a schedule, it builds a
-poster-wall image from your Letterboxd account **entirely locally**, with no
+poster-wall image from your watch history **entirely locally**, with no
 server round-trip, and applies it as your desktop wallpaper (and, if you
 enable it, your lock screen), sized to your primary monitor.
 
@@ -93,22 +93,30 @@ for Microsoft Store distribution) can also be built - see
 1. Run `Wallboxd.exe` (or launch "Wallboxd" from the Start menu if installed
    via MSIX). It starts in the system tray.
 2. Right-click the tray icon → **Settings**
-3. Enter your Letterboxd username, pick a wallpaper style and refresh
+3. Select **Letterboxd** or **Trakt**, enter your username for that service, and pick a wallpaper style and refresh
    interval, and toggle autostart as you like. Press **OK**.
 4. The first refresh fetches and applies your poster wall.
 
 The tray menu offers **Refresh now** / **Settings...** / **Exit**.
 
+### Trakt setup
+
+Wallboxd supports recent movies from public Trakt profiles. For a local build, register an app in the [Trakt developer portal](https://developer.trakt.tv/apps), set the public Client ID as the Windows user environment variable `TRAKT_CLIENT_ID`, and restart Wallboxd. No TMDB key, OAuth client secret or access token is needed for public history.
+
+For tagged GitHub releases, maintainers can set the same public Client ID as the Wallboxd repository Actions variable `TRAKT_CLIENT_ID`. A runtime value overrides the compiled default. When neither value is configured, Letterboxd remains available. To smoke-test the public `lrs` profile from a shell with the client ID set, run `cargo test --locked trakt_live_lrs -- --ignored`. This renders in memory without applying a wallpaper.
+
+Wallboxd uses Trakt but is not endorsed or certified by Trakt.
+
 ## How it works
 
-Wallboxd fetches your public Letterboxd diary RSS feed directly, downloads
-each entry's poster from Letterboxd's own CDN, and composites them into an
+Wallboxd reads public Letterboxd RSS or Trakt movie history and composites
+the relevant posters into an
 edge-to-edge poster wall in-process, sized to your primary monitor. The
 result is applied as your desktop wallpaper via the Windows API, and - for
 the MSIX build - your lock screen too.
 
-Everything runs locally: there's no server involved in generating the wall,
-so there's nothing external to be slow or unavailable.
+Rendering runs on your PC. Refreshing requires access to the selected service
+and its poster CDN. Wallboxd caches Trakt posters locally for future refreshes.
 
 ## Data
 
@@ -119,6 +127,7 @@ Everything lives in `%LOCALAPPDATA%\Wallboxd`:
 | `config.json`     | Username, refresh interval, autostart, wallpaper style |
 | `wallpaper.jpg`   | Cached poster wall (re-applied at startup)         |
 | `lockscreen.jpg`  | Cached lock screen wall (only if it differs from the desktop one) |
+| `trakt-posters/`  | Local WebP poster cache for Trakt |
 | `Wallboxd.log`    | Append-only diagnostic log - there is no console output |
 
 To fully remove Wallboxd: exit via the tray menu, delete

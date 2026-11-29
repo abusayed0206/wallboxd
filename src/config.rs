@@ -48,6 +48,14 @@ impl WallpaperStyle {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PosterSource {
+    #[default]
+    Letterboxd,
+    Trakt,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     /// Master switch: when false, nothing runs automatically (startup,
@@ -59,6 +67,8 @@ pub struct Config {
     /// clicking them is itself the explicit consent.
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub source: PosterSource,
     pub username: String,
     pub interval_minutes: u32,
     pub autostart: bool,
@@ -76,6 +86,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
+            source: PosterSource::default(),
             username: "abusayed".to_string(),
             interval_minutes: 60,
             autostart: true,

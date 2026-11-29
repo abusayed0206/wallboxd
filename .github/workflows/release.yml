@@ -50,6 +50,8 @@ jobs:
           }
 
       - name: Build (release)
+        env:
+          TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID }}
         run: cargo build --release --locked
 
       - name: Package plain exe

@@ -106,6 +106,7 @@ pub fn refresh(cfg: &Config, on_progress: &(dyn Fn(u32, u32) + Sync)) -> Result<
     let main_path = cache_path();
 
     fetch_wallpaper(
+        cfg.source,
         &cfg.username,
         w,
         h,
@@ -128,6 +129,7 @@ pub fn refresh(cfg: &Config, on_progress: &(dyn Fn(u32, u32) + Sync)) -> Result<
         } else {
             let path = lockscreen_cache_path();
             fetch_wallpaper(
+                cfg.source,
                 lock_user,
                 w,
                 h,
@@ -149,6 +151,7 @@ pub fn refresh(cfg: &Config, on_progress: &(dyn Fn(u32, u32) + Sync)) -> Result<
 
 #[allow(clippy::too_many_arguments)]
 fn fetch_wallpaper(
+    source: crate::config::PosterSource,
     username: &str,
     w: i32,
     h: i32,
@@ -160,6 +163,7 @@ fn fetch_wallpaper(
     let mut last_err = String::new();
     for attempt in 0..MAX_ATTEMPTS {
         match crate::wallgen::generate(
+            source,
             username,
             w as u32,
             h as u32,

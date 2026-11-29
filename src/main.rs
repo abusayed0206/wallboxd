@@ -8,6 +8,7 @@ mod letterboxd;
 mod poster_layout;
 mod progress;
 mod settings_dialog;
+mod trakt;
 mod tray;
 mod uifont;
 mod wallerror;
