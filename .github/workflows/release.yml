@@ -112,5 +112,5 @@ jobs:
           generate_release_notes: true
           body: |
             **Two downloads:**
-            - `Wallboxd-*-windows-x64.zip` - plain exe, no installer. Simplest option, but can't set the lock screen (needs package identity).
-            - `Wallboxd-*-windows-x64.msix` - unsigned MSIX. Enables the lock screen feature, but Windows won't install an unsigned package by default - see [`packaging/README.md`](https://github.com/${{ github.repository }}/blob/main/packaging/README.md#local-build--test-sideload) for the local test-signing + sideloading steps. For a normal signed install, use the Microsoft Store listing instead once it's live.
+            - `Wallboxd-*-windows-x64.zip` - plain exe, no installer. Sets the desktop wallpaper and the lock screen; nothing else needed.
+            - `Wallboxd-*-windows-x64.msix` - unsigned MSIX, for Store-identical package identity. Windows won't install an unsigned package by default - see [`packaging/README.md`](https://github.com/${{ github.repository }}/blob/main/packaging/README.md#local-build--test-sideload) for the local test-signing + sideloading steps. For a normal signed install, use the Microsoft Store listing.
