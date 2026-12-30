@@ -156,3 +156,7 @@ submission. CI runs `cargo fmt` → `cargo clippy -D warnings` →
 ---
 
 Not affiliated with Letterboxd.
+
+## License
+
+[MIT](LICENSE)
