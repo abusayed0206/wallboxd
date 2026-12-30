@@ -76,6 +76,12 @@ with nothing extra to download, no Visual C++ Redistributable required.
 
 ## Install
 
+With winget, from the Microsoft Store:
+
+```powershell
+winget install 9N8JQGG8R5MQ --source msstore
+```
+
 Get it from the [Microsoft Store](https://get.microsoft.com/installer/download/9n8jqgg8r5mq?referrer=appbadge),
 grab the latest release from the [Releases page](../../releases), or build
 from source:
